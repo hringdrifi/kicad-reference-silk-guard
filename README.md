@@ -18,6 +18,10 @@ It reports a reference when the text is at least the configured ratio closer to
 another nearby footprint body than to its owner. The search radius only limits
 which other footprints are considered before the body-distance check.
 
+Reference text distance is measured from the text bounding box, not only from
+the text anchor point. If the text overlaps a footprint body, the report also
+shows the overlap amount.
+
 If a footprint has neither courtyard nor fab graphics, the plugin falls back to
 the footprint origin instead of estimating the body from pads.
 

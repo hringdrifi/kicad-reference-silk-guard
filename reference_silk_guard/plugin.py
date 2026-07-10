@@ -19,6 +19,8 @@ class ReferenceIssue:
     closest_reference: str | None = None
     own_distance_mm: float | None = None
     closest_distance_mm: float | None = None
+    own_overlap_mm: float | None = None
+    closest_overlap_mm: float | None = None
     footprint_axis: str | None = None
     reference_axis: str | None = None
     x_mm: float | None = None
@@ -85,6 +87,32 @@ def _distance_to_rect_bounds_mm(
     return pcbnew.ToMM(math.hypot(dx, dy))
 
 
+def _rect_distance_and_overlap_mm(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> tuple[float, float]:
+    a_left, a_top, a_right, a_bottom = a
+    b_left, b_top, b_right, b_bottom = b
+    if a_left > a_right:
+        a_left, a_right = a_right, a_left
+    if a_top > a_bottom:
+        a_top, a_bottom = a_bottom, a_top
+    if b_left > b_right:
+        b_left, b_right = b_right, b_left
+    if b_top > b_bottom:
+        b_top, b_bottom = b_bottom, b_top
+
+    dx = max(b_left - a_right, a_left - b_right, 0.0)
+    dy = max(b_top - a_bottom, a_top - b_bottom, 0.0)
+    distance = pcbnew.ToMM(math.hypot(dx, dy))
+
+    overlap_x = min(a_right, b_right) - max(a_left, b_left)
+    overlap_y = min(a_bottom, b_bottom) - max(a_top, b_top)
+    if overlap_x <= 0.0 or overlap_y <= 0.0:
+        return distance, 0.0
+    return distance, pcbnew.ToMM(min(overlap_x, overlap_y))
+
+
 def _distance_to_oriented_bounds_mm(point, bounds: OrientedBounds) -> float:
     local_point = _rotate_to_local(
         _point_xy(point),
@@ -92,6 +120,36 @@ def _distance_to_oriented_bounds_mm(point, bounds: OrientedBounds) -> float:
         bounds.rotation_degrees,
     )
     return _distance_to_rect_bounds_mm(local_point, bounds.local_bounds)
+
+
+def _bounds_in_oriented_space(
+    item_bounds: tuple[float, float, float, float],
+    target_bounds: OrientedBounds,
+) -> tuple[float, float, float, float]:
+    local_bounds = None
+    for point in _rect_corners_from_bounds(item_bounds):
+        local_point = _rotate_to_local(
+            point,
+            target_bounds.origin,
+            target_bounds.rotation_degrees,
+        )
+        point_bounds = (
+            local_point[0],
+            local_point[1],
+            local_point[0],
+            local_point[1],
+        )
+        local_bounds = _merge_bounds(local_bounds, point_bounds)
+    assert local_bounds is not None
+    return local_bounds
+
+
+def _bounds_to_oriented_bounds_metrics_mm(
+    item_bounds: tuple[float, float, float, float],
+    target_bounds: OrientedBounds,
+) -> tuple[float, float]:
+    local_item_bounds = _bounds_in_oriented_space(item_bounds, target_bounds)
+    return _rect_distance_and_overlap_mm(local_item_bounds, target_bounds.local_bounds)
 
 
 def _merge_bounds(
@@ -119,7 +177,13 @@ def _layer_ids(names: tuple[str, ...]) -> set[int]:
 
 
 def _rect_corners(rect) -> list[tuple[float, float]]:
-    left, top, right, bottom = _rect_bounds(rect)
+    return _rect_corners_from_bounds(_rect_bounds(rect))
+
+
+def _rect_corners_from_bounds(
+    bounds: tuple[float, float, float, float],
+) -> list[tuple[float, float]]:
+    left, top, right, bottom = bounds
     return [
         (left, top),
         (left, bottom),
@@ -231,6 +295,13 @@ def _reference_text_item(footprint):
         return footprint.GetReferenceText()
 
 
+def _reference_text_bounds(ref_item) -> tuple[float, float, float, float] | None:
+    try:
+        return _rect_bounds(ref_item.GetBoundingBox())
+    except AttributeError:
+        return None
+
+
 def _footprint_reference(footprint) -> str:
     ref = footprint.GetReference()
     if isinstance(ref, str):
@@ -279,11 +350,36 @@ def _collect_reference_data(footprints):
                 "reference": _footprint_reference(footprint),
                 "ref_item": ref_item,
                 "ref_position": ref_position,
+                "ref_bounds": _reference_text_bounds(ref_item),
                 "footprint_position": footprint_position,
                 "body_bounds": _footprint_body_bounds(footprint),
             }
         )
     return data
+
+
+def _reference_to_body_metrics_mm(
+    item, body_bounds, fallback_position
+) -> tuple[float, float]:
+    ref_bounds = item["ref_bounds"]
+    if ref_bounds is not None and body_bounds is not None:
+        return _bounds_to_oriented_bounds_metrics_mm(ref_bounds, body_bounds)
+    if body_bounds is not None:
+        return _distance_to_oriented_bounds_mm(item["ref_position"], body_bounds), 0.0
+    return _distance_mm(item["ref_position"], fallback_position), 0.0
+
+
+def _is_closer_metric(
+    distance: float,
+    overlap: float,
+    closest_distance: float | None,
+    closest_overlap: float,
+) -> bool:
+    if closest_distance is None:
+        return True
+    if distance != closest_distance:
+        return distance < closest_distance
+    return overlap > closest_overlap
 
 
 def find_suspect_reference_positions(
@@ -294,13 +390,12 @@ def find_suspect_reference_positions(
     data = _collect_reference_data(footprints)
     issues = []
     for item in data:
-        own_distance = (
-            _distance_to_oriented_bounds_mm(item["ref_position"], item["body_bounds"])
-            if item["body_bounds"] is not None
-            else _distance_mm(item["ref_position"], item["footprint_position"])
+        own_distance, own_overlap = _reference_to_body_metrics_mm(
+            item, item["body_bounds"], item["footprint_position"]
         )
         closest = None
         closest_distance = None
+        closest_overlap = 0.0
         for other in data:
             if other is item:
                 continue
@@ -309,21 +404,24 @@ def find_suspect_reference_positions(
             )
             if origin_distance > search_radius_mm:
                 continue
-            distance = (
-                _distance_to_oriented_bounds_mm(
-                    item["ref_position"], other["body_bounds"]
-                )
-                if other["body_bounds"] is not None
-                else _distance_mm(item["ref_position"], other["footprint_position"])
+            distance, overlap = _reference_to_body_metrics_mm(
+                item,
+                other["body_bounds"],
+                other["footprint_position"],
             )
-            if closest_distance is None or distance < closest_distance:
+            if _is_closer_metric(distance, overlap, closest_distance, closest_overlap):
                 closest = other
                 closest_distance = distance
+                closest_overlap = overlap
 
         if closest is None or closest_distance is None:
             continue
-        if own_distance < closest_distance * min_ratio:
-            continue
+        if own_distance == 0.0 and closest_distance == 0.0:
+            if closest_overlap <= own_overlap * min_ratio:
+                continue
+        else:
+            if own_distance < closest_distance * min_ratio:
+                continue
 
         x, y = _point_xy(item["ref_position"])
         issues.append(
@@ -333,6 +431,8 @@ def find_suspect_reference_positions(
                 closest_reference=closest["reference"],
                 own_distance_mm=own_distance,
                 closest_distance_mm=closest_distance,
+                own_overlap_mm=own_overlap,
+                closest_overlap_mm=closest_overlap,
                 x_mm=pcbnew.ToMM(x),
                 y_mm=pcbnew.ToMM(y),
             )
@@ -489,11 +589,20 @@ class ReferenceSilkGuardPlugin(pcbnew.ActionPlugin):
         lines = []
         for issue in issues:
             if issue.kind == "position":
+                overlap = ""
+                if (issue.own_overlap_mm or 0.0) > 0.0 or (
+                    issue.closest_overlap_mm or 0.0
+                ) > 0.0:
+                    overlap = (
+                        f", overlap own {issue.own_overlap_mm:.2f} mm, "
+                        f"other {issue.closest_overlap_mm:.2f} mm"
+                    )
                 lines.append(
                     f"[position] {issue.reference}: near {issue.closest_reference} "
                     f"(own {issue.own_distance_mm:.2f} mm, "
                     f"other {issue.closest_distance_mm:.2f} mm, "
-                    f"at {issue.x_mm:.2f}, {issue.y_mm:.2f} mm)"
+                    f"at {issue.x_mm:.2f}, {issue.y_mm:.2f} mm"
+                    f"{overlap})"
                 )
             else:
                 lines.append(
