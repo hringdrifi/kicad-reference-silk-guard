@@ -42,7 +42,8 @@ Then in KiCad PCB Editor, run:
 Tools > External Plugins > Refresh Plugins
 ```
 
-The action appears as `Reference Silk Guard`.
+The action appears as `Reference Silk Guard` in the external plugins menu and
+as a toolbar button.
 
 ## Suggested settings
 

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 
 import pcbnew
 import wx
 
 
 PLUGIN_NAME = "Reference Silk Guard"
+PLUGIN_DIR = Path(__file__).resolve().parent
 
 
 @dataclass
@@ -449,7 +451,8 @@ class ReferenceSilkGuardPlugin(pcbnew.ActionPlugin):
             "Find reference designators placed near another footprint "
             "or rotated against their footprint"
         )
-        self.show_toolbar_button = False
+        self.show_toolbar_button = True
+        self.icon_file_name = str(PLUGIN_DIR / "icon.png")
 
     def Run(self):
         board = pcbnew.GetBoard()
